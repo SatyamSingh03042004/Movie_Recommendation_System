@@ -1,11 +1,7 @@
-import requests
-import streamlit as st
+from html import escape
 
-# =============================
-# CONFIG
-# =============================
-API_BASE = "https://movie-rec-466x.onrender.com" or "http://127.0.0.1:8000"
-TMDB_IMG = "https://image.tmdb.org/t/p/w500"
+import streamlit as st
+import main as movies
 
 st.set_page_config(page_title="Movie Recommender", page_icon="🎬", layout="wide")
 
@@ -40,7 +36,7 @@ if qp_id:
     try:
         st.session_state.selected_tmdb_id = int(qp_id)
         st.session_state.view = "details"
-    except:
+    except (TypeError, ValueError):
         pass
 
 
@@ -61,17 +57,14 @@ def goto_details(tmdb_id: int):
 
 
 # =============================
-# API HELPERS
+# DATA ACCESS
 # =============================
-@st.cache_data(ttl=30)  # short cache for autocomplete
-def api_get_json(path: str, params: dict | None = None):
+def load(function, *args):
     try:
-        r = requests.get(f"{API_BASE}{path}", params=params, timeout=25)
-        if r.status_code >= 400:
-            return None, f"HTTP {r.status_code}: {r.text[:300]}"
-        return r.json(), None
-    except Exception as e:
-        return None, f"Request failed: {e}"
+        return function(*args)
+    except movies.MovieError as exc:
+        st.error(str(exc))
+        st.stop()
 
 
 def poster_grid(cards, cols=6, key_prefix="grid"):
@@ -104,104 +97,25 @@ def poster_grid(cards, cols=6, key_prefix="grid"):
                         goto_details(tmdb_id)
 
                 st.markdown(
-                    f"<div class='movie-title'>{title}</div>", unsafe_allow_html=True
+                    f"<div class='movie-title'>{escape(title)}</div>", unsafe_allow_html=True
                 )
 
 
-def to_cards_from_tfidf_items(tfidf_items):
-    cards = []
-    for x in tfidf_items or []:
-        tmdb = x.get("tmdb") or {}
-        if tmdb.get("tmdb_id"):
-            cards.append(
-                {
-                    "tmdb_id": tmdb["tmdb_id"],
-                    "title": tmdb.get("title") or x.get("title") or "Untitled",
-                    "poster_url": tmdb.get("poster_url"),
-                }
-            )
-    return cards
-
-
-# =============================
-# IMPORTANT: Robust TMDB search parsing
-# Supports BOTH API shapes:
-# 1) raw TMDB: {"results":[{id,title,poster_path,...}]}
-# 2) list cards: [{tmdb_id,title,poster_url,...}]
-# =============================
-def parse_tmdb_search_to_cards(data, keyword: str, limit: int = 24):
-    """
-    Returns:
-      suggestions: list[(label, tmdb_id)]
-      cards: list[{tmdb_id,title,poster_url}]
-    """
-    keyword_l = keyword.strip().lower()
-
-    # A) If API returns dict with 'results'
-    if isinstance(data, dict) and "results" in data:
-        raw = data.get("results") or []
-        raw_items = []
-        for m in raw:
-            title = (m.get("title") or "").strip()
-            tmdb_id = m.get("id")
-            poster_path = m.get("poster_path")
-            if not title or not tmdb_id:
-                continue
-            raw_items.append(
-                {
-                    "tmdb_id": int(tmdb_id),
-                    "title": title,
-                    "poster_url": f"{TMDB_IMG}{poster_path}" if poster_path else None,
-                    "release_date": m.get("release_date", ""),
-                }
-            )
-
-    # B) If API returns already as list
-    elif isinstance(data, list):
-        raw_items = []
-        for m in data:
-            # might be {tmdb_id,title,poster_url}
-            tmdb_id = m.get("tmdb_id") or m.get("id")
-            title = (m.get("title") or "").strip()
-            poster_url = m.get("poster_url")
-            if not title or not tmdb_id:
-                continue
-            raw_items.append(
-                {
-                    "tmdb_id": int(tmdb_id),
-                    "title": title,
-                    "poster_url": poster_url,
-                    "release_date": m.get("release_date", ""),
-                }
-            )
-    else:
-        return [], []
-
-    # Word-match filtering (contains)
-    matched = [x for x in raw_items if keyword_l in x["title"].lower()]
-
-    # If nothing matched, fallback to raw list (so never blank)
-    final_list = matched if matched else raw_items
-
-    # Suggestions = top 10 labels
+def search_results(items, keyword):
+    matches = [m for m in items if keyword.casefold() in m["title"].casefold()] or items
     suggestions = []
-    for x in final_list[:10]:
-        year = (x.get("release_date") or "")[:4]
-        label = f"{x['title']} ({year})" if year else x["title"]
-        suggestions.append((label, x["tmdb_id"]))
-
-    # Cards = top N
-    cards = [
-        {"tmdb_id": x["tmdb_id"], "title": x["title"], "poster_url": x["poster_url"]}
-        for x in final_list[:limit]
-    ]
-    return suggestions, cards
+    for movie in matches[:10]:
+        year = (movie.get("release_date") or "")[:4]
+        label = movie["title"] + (f" ({year})" if year else "")
+        suggestions.append((label, movie["tmdb_id"]))
+    return suggestions, matches[:24]
 
 
 # =============================
 # SIDEBAR (clean)
 # =============================
 with st.sidebar:
+    st.caption("This product uses the TMDB API but is not endorsed or certified by TMDB.")
     st.markdown("## 🎬 Menu")
     if st.button("🏠 Home"):
         goto_home()
@@ -240,42 +154,26 @@ if st.session_state.view == "home":
         if len(typed.strip()) < 2:
             st.caption("Type at least 2 characters for suggestions.")
         else:
-            data, err = api_get_json("/tmdb/search", params={"query": typed.strip()})
-
-            if err or data is None:
-                st.error(f"Search failed: {err}")
-            else:
-                suggestions, cards = parse_tmdb_search_to_cards(
-                    data, typed.strip(), limit=24
+            data = load(movies.search, typed.strip())
+            suggestions, cards = search_results(data, typed.strip())
+            if suggestions:
+                selected = st.selectbox(
+                    "Suggestions", suggestions, index=None,
+                    format_func=lambda item: item[0], placeholder="Select a movie",
                 )
-
-                # Dropdown
-                if suggestions:
-                    labels = ["-- Select a movie --"] + [s[0] for s in suggestions]
-                    selected = st.selectbox("Suggestions", labels, index=0)
-
-                    if selected != "-- Select a movie --":
-                        # map label -> id
-                        label_to_id = {s[0]: s[1] for s in suggestions}
-                        goto_details(label_to_id[selected])
-                else:
-                    st.info("No suggestions found. Try another keyword.")
-
+                if selected is not None:
+                    goto_details(selected[1])
                 st.markdown("### Results")
                 poster_grid(cards, cols=grid_cols, key_prefix="search_results")
+            else:
+                st.info("No suggestions found. Try another keyword.")
 
         st.stop()
 
     # HOME FEED MODE
     st.markdown(f"### 🏠 Home — {home_category.replace('_',' ').title()}")
 
-    home_cards, err = api_get_json(
-        "/home", params={"category": home_category, "limit": 24}
-    )
-    if err or not home_cards:
-        st.error(f"Home feed failed: {err or 'Unknown error'}")
-        st.stop()
-
+    home_cards = load(movies.home, home_category)
     poster_grid(home_cards, cols=grid_cols, key_prefix="home_feed")
 
 # ==========================================================
@@ -297,11 +195,7 @@ elif st.session_state.view == "details":
         if st.button("← Back to Home"):
             goto_home()
 
-    # Details (your FastAPI safe route)
-    data, err = api_get_json(f"/movie/id/{tmdb_id}")
-    if err or not data:
-        st.error(f"Could not load details: {err or 'Unknown error'}")
-        st.stop()
+    data = load(movies.details, tmdb_id)
 
     # Layout: Poster LEFT, Details RIGHT
     left, right = st.columns([1, 2.4], gap="large")
@@ -320,10 +214,10 @@ elif st.session_state.view == "details":
         release = data.get("release_date") or "-"
         genres = ", ".join([g["name"] for g in data.get("genres", [])]) or "-"
         st.markdown(
-            f"<div class='small-muted'>Release: {release}</div>", unsafe_allow_html=True
+            f"<div class='small-muted'>Release: {escape(release)}</div>", unsafe_allow_html=True
         )
         st.markdown(
-            f"<div class='small-muted'>Genres: {genres}</div>", unsafe_allow_html=True
+            f"<div class='small-muted'>Genres: {escape(genres)}</div>", unsafe_allow_html=True
         )
         st.markdown("---")
         st.markdown("### Overview")
@@ -337,38 +231,22 @@ elif st.session_state.view == "details":
     st.divider()
     st.markdown("### ✅ Recommendations")
 
-    # Recommendations (TF-IDF + Genre) via your bundle endpoint
-    title = (data.get("title") or "").strip()
-    if title:
-        bundle, err2 = api_get_json(
-            "/movie/search",
-            params={"query": title, "tfidf_top_n": 12, "genre_limit": 12},
-        )
+    st.markdown("#### 🔎 Similar Movies (TF-IDF)")
+    try:
+        cards, missing = movies.similar_movies(data["title"], tmdb_id)
+        if cards:
+            poster_grid(cards, cols=grid_cols, key_prefix="details_tfidf")
+        if missing:
+            st.caption("Additional matches without posters")
+            st.text(" • ".join(missing))
+        if not cards and not missing:
+            st.info("No matches in the local movie collection. Try the genre picks below.")
+    except movies.MovieError as exc:
+        st.warning(str(exc))
 
-        if not err2 and bundle:
-            st.markdown("#### 🔎 Similar Movies (TF-IDF)")
-            poster_grid(
-                to_cards_from_tfidf_items(bundle.get("tfidf_recommendations")),
-                cols=grid_cols,
-                key_prefix="details_tfidf",
-            )
-
-            st.markdown("#### 🎭 More Like This (Genre)")
-            poster_grid(
-                bundle.get("genre_recommendations", []),
-                cols=grid_cols,
-                key_prefix="details_genre",
-            )
-        else:
-            st.info("Showing Genre recommendations (fallback).")
-            genre_only, err3 = api_get_json(
-                "/recommend/genre", params={"tmdb_id": tmdb_id, "limit": 18}
-            )
-            if not err3 and genre_only:
-                poster_grid(
-                    genre_only, cols=grid_cols, key_prefix="details_genre_fallback"
-                )
-            else:
-                st.warning("No recommendations available right now.")
+    st.markdown("#### 🎭 More Like This (Genre)")
+    if data["genres"]:
+        picks = load(movies.genre_movies, data["genres"][0]["id"], tmdb_id)
+        poster_grid(picks, cols=grid_cols, key_prefix="details_genre")
     else:
-        st.warning("No title available to compute recommendations.")
+        st.info("No genre information available for this title.")
